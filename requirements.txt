@@ -1,0 +1,8 @@
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch
+streamlit>=1.36
+transformers>=4.50,<5
+huggingface_hub
+safetensors
+pandas
+scikit-learn
