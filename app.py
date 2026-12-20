@@ -1,14 +1,12 @@
 """SnareScan: Streamlit app for the fine-tuned DistilBERT phishing email classifier.
 
-The model can come from two places:
-  1. A local folder (default: ./snarescan_model next to this file), or
-  2. The Hugging Face Hub repo "jorgeMac1223/snarescan-distilbert" (used when no local folder exists).
-
-Set SNARESCAN_MODEL (environment variable or Streamlit secret) to a folder path or a Hub repo id.
+The model loads from a local ./snarescan_model folder if there is one, otherwise from the
+Hugging Face Hub repo "jorgeMac1223/snarescan-distilbert".
+Set SNARESCAN_MODEL (environment variable or Streamlit secret) to use a different folder or repo.
 For a private Hub repo, also set HF_TOKEN.
 """
+import html
 import io
-import json
 import os
 import re
 from pathlib import Path
@@ -23,8 +21,97 @@ APP_DIR = Path(__file__).resolve().parent
 DEFAULT_LOCAL_MODEL = APP_DIR / "snarescan_model"
 DEFAULT_HUB_MODEL = "jorgeMac1223/snarescan-distilbert"
 MAX_LENGTH = 512
+TOP_FOCUS = 5
 
-st.set_page_config(page_title="SnareScan", page_icon="🎣", layout="wide")
+st.set_page_config(page_title="SnareScan · Phishing detector", page_icon="🎣", layout="wide")
+
+# ---------------------------------------------------------------- style
+st.markdown("""
+<style>
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&display=swap');
+:root {
+  --bg: #0a0d14; --panel: #121722; --panel-2: #171d2b; --line: rgba(255,255,255,0.08);
+  --text: #e7eaf0; --muted: #8b93a7; --red: #ff4d5e; --red-soft: rgba(255,77,94,0.14);
+  --amber: #ffb547; --green: #34d399; --accent: #7c8cff;
+}
+html, body, [class*="css"], .stApp { font-family: 'Inter', system-ui, sans-serif; }
+.stApp { background: radial-gradient(1200px 600px at 10% -10%, rgba(124,140,255,0.10), transparent 60%),
+                     radial-gradient(900px 500px at 100% 0%, rgba(255,77,94,0.08), transparent 60%), var(--bg);
+         color: var(--text); }
+[data-testid="stHeader"] { background: transparent; }
+[data-testid="stSidebar"] { background: var(--panel); border-right: 1px solid var(--line); }
+.block-container { padding-top: 2rem; max-width: 1250px; }
+
+/* hero */
+.hero { display:flex; align-items:center; gap:16px; margin-bottom: 0.4rem; }
+.hero-logo { width:52px; height:52px; border-radius:14px; display:grid; place-items:center; font-size:28px;
+             background: linear-gradient(135deg, #ff4d5e, #7c8cff); box-shadow: 0 8px 30px rgba(255,77,94,0.25); }
+.hero h1 { margin:0; font-size: 2.2rem; font-weight: 800; letter-spacing: -0.02em;
+           background: linear-gradient(90deg, #fff, #b9c0d4); -webkit-background-clip: text; color: transparent; }
+.hero p { margin: 2px 0 0; color: var(--muted); }
+.chip { display:inline-block; padding: 3px 10px; border-radius: 999px; font-size: 0.75rem; font-weight:600;
+        border:1px solid var(--line); background: var(--panel-2); color: var(--muted); margin-right:6px; }
+
+/* cards */
+.card { background: linear-gradient(180deg, var(--panel-2), var(--panel)); border:1px solid var(--line);
+        border-radius: 18px; padding: 20px 22px; margin-bottom: 16px; }
+.card h3 { margin: 0 0 4px; font-size: 1.05rem; font-weight: 700; }
+.card .sub { color: var(--muted); font-size: 0.85rem; margin-bottom: 12px; }
+
+/* verdict */
+.verdict { border-radius: 18px; padding: 22px; margin-bottom: 16px; border:1px solid var(--line); }
+.verdict .label { font-size: 0.8rem; text-transform: uppercase; letter-spacing: .12em; font-weight: 700; opacity:.85; }
+.verdict .title { font-size: 1.7rem; font-weight: 800; margin: 4px 0 10px; letter-spacing: -0.01em; }
+.meter { height: 10px; border-radius: 999px; background: rgba(255,255,255,0.08); overflow: hidden; }
+.meter > div { height: 100%; border-radius: 999px; }
+.verdict .row { display:flex; justify-content:space-between; color: var(--muted); font-size: 0.8rem; margin-top: 8px; }
+.v-high { background: linear-gradient(135deg, rgba(255,77,94,0.22), rgba(255,77,94,0.06)); border-color: rgba(255,77,94,0.35); }
+.v-mid  { background: linear-gradient(135deg, rgba(255,181,71,0.20), rgba(255,181,71,0.05)); border-color: rgba(255,181,71,0.35); }
+.v-low  { background: linear-gradient(135deg, rgba(52,211,153,0.18), rgba(52,211,153,0.05)); border-color: rgba(52,211,153,0.30); }
+
+/* focus view */
+.email-view { line-height: 2.0; font-size: 0.95rem; color: #cfd4e0; background: #0d111a; border: 1px solid var(--line);
+              border-radius: 14px; padding: 16px 18px; max-height: 360px; overflow-y: auto; white-space: normal; }
+.fw { padding: 2px 4px; border-radius: 6px; color: #fff; }
+.badge { display:inline-grid; place-items:center; min-width: 18px; height: 18px; border-radius: 999px; font-size: 0.68rem;
+         font-weight: 800; background: var(--red); color: #fff; margin-right: 3px; vertical-align: 2px;
+         box-shadow: 0 0 0 3px rgba(255,77,94,0.25); }
+.focus-item { display:flex; gap: 12px; align-items:flex-start; padding: 10px 12px; border-radius: 12px;
+              border: 1px solid var(--line); background: rgba(255,255,255,0.02); margin-bottom: 8px; text-decoration:none; }
+a.focus-item, a.focus-item * { text-decoration: none !important; color: inherit; }
+.focus-item:hover { border-color: rgba(255,77,94,0.45); background: var(--red-soft); }
+.focus-item .n { flex: none; width: 26px; height: 26px; border-radius: 8px; display:grid; place-items:center;
+                 background: var(--red); color: #fff; font-weight: 800; font-size: 0.8rem; }
+.focus-item .w { font-weight: 700; color: #fff !important; }
+.focus-item .ctx { color: var(--muted) !important; font-size: 0.82rem; margin-top: 2px; }
+.focus-item .ctx b { color: #ffd0d5; }
+.bar { height: 6px; border-radius: 999px; background: rgba(255,255,255,0.07); margin-top: 6px; }
+.bar > div { height: 100%; border-radius: 999px; background: linear-gradient(90deg, #ff4d5e, #ff8a7a); }
+.share { margin-left:auto; color:#ffb3bb !important; font-weight:700; font-size:0.85rem; white-space:nowrap; }
+.legend { display:flex; gap:14px; align-items:center; color: var(--muted); font-size: 0.8rem; margin: 8px 0 2px; }
+.legend .sw { display:inline-block; width: 34px; height: 10px; border-radius: 4px;
+              background: linear-gradient(90deg, rgba(255,77,94,0.18), rgba(255,77,94,0.85)); vertical-align: middle; }
+
+/* sign list */
+.sign { padding: 8px 12px; border-radius: 10px; border:1px solid var(--line); margin-bottom: 6px; font-size: 0.88rem; }
+.sign b { color: #fff; }
+
+/* widgets */
+.stTextInput input, .stTextArea textarea { background: #0d111a !important; border-radius: 12px !important;
+    border: 1px solid var(--line) !important; color: var(--text) !important; }
+.stButton > button { border-radius: 12px; border: 1px solid var(--line); background: var(--panel-2); color: var(--text);
+                     font-weight: 600; transition: all .15s ease; }
+.stButton > button:hover { border-color: rgba(124,140,255,0.6); color: #fff; transform: translateY(-1px); }
+.stButton > button[kind="primary"] { background: linear-gradient(135deg, #ff4d5e, #e8364b); border: none; color: #fff;
+                                     box-shadow: 0 8px 24px rgba(255,77,94,0.30); }
+.stTabs [data-baseweb="tab-list"] { gap: 6px; background: var(--panel); padding: 6px; border-radius: 14px; border:1px solid var(--line); }
+.stTabs [data-baseweb="tab"] { border-radius: 10px; padding: 8px 16px; height: auto; }
+.stTabs [aria-selected="true"] { background: var(--panel-2); }
+.stTabs [data-baseweb="tab-highlight"], .stTabs [data-baseweb="tab-border"] { display: none; }
+[data-testid="stMetric"] { background: var(--panel); border:1px solid var(--line); border-radius: 14px; padding: 12px 14px; }
+.footer { color: var(--muted); font-size: 0.78rem; text-align:center; margin-top: 30px; }
+</style>
+""", unsafe_allow_html=True)
 
 
 # ---------------------------------------------------------------- configuration
@@ -38,7 +125,6 @@ def get_setting(name, default=None):
         return default
 
 
-# Use a local snarescan_model folder if there is one, otherwise download from Hugging Face Hub.
 MODEL_SOURCE = get_setting(
     "SNARESCAN_MODEL", str(DEFAULT_LOCAL_MODEL) if DEFAULT_LOCAL_MODEL.is_dir() else DEFAULT_HUB_MODEL
 )
@@ -46,13 +132,86 @@ HF_TOKEN = get_setting("HF_TOKEN")
 IS_LOCAL = Path(MODEL_SOURCE).is_dir()
 
 
-# ---------------------------------------------------------------- model loading
 @st.cache_resource(show_spinner="Loading the SnareScan model (first start can take ~30 s)…")
 def load_model(source, token):
     return SnareScanModel.load(source, token=token, max_length=MAX_LENGTH)
 
 
 join_email = SnareScanModel.join_email
+
+
+# ---------------------------------------------------------------- display helpers
+def fmt_score(p):
+    """The model's probabilities are overconfident, so never show a fake-precise 100.0% / 0.0%."""
+    if p >= 0.99:
+        return "99%+"
+    if p <= 0.01:
+        return "<1%"
+    return f"{p:.0%}"
+
+
+def verdict_html(p, threshold):
+    if p >= max(threshold, 0.9):
+        cls, label, title, color = "v-high", "High risk", "⚠️ Likely phishing", "#ff4d5e"
+    elif p >= threshold:
+        cls, label, title, color = "v-mid", "Suspicious", "⚠️ Possibly phishing", "#ffb547"
+    elif p >= 0.1:
+        cls, label, title, color = "v-mid", "Uncertain", "🤔 Probably legitimate", "#ffb547"
+    else:
+        cls, label, title, color = "v-low", "Low risk", "✅ Likely legitimate", "#34d399"
+    width = max(3, min(100, p * 100))
+    return f"""
+    <div class="verdict {cls}">
+      <div class="label" style="color:{color}">{label}</div>
+      <div class="title">{title}</div>
+      <div class="meter"><div style="width:{width:.0f}%;background:{color}"></div></div>
+      <div class="row"><span>Phishing score: <b style="color:#fff">{fmt_score(p)}</b></span>
+                       <span>flag at ≥ {threshold:.0%}</span></div>
+    </div>"""
+
+
+def focus_html(pairs, top_n=TOP_FOCUS):
+    """Email with red highlights + numbered badges on the top words, and a matching focus map."""
+    pos = [max(0.0, v) for _, v in pairs]
+    total = sum(pos)
+    if total <= 1e-9:
+        return None, None
+    peak = max(pos)
+    ranked = sorted([i for i, v in enumerate(pos) if v > 0], key=lambda i: pos[i], reverse=True)[:top_n]
+    rank_of = {i: r + 1 for r, i in enumerate(ranked)}
+
+    spans = []
+    for i, (word, _) in enumerate(pairs):
+        a = pos[i] / peak
+        w = html.escape(word)
+        if i in rank_of:
+            spans.append(f'<span id="focus-{rank_of[i]}"><span class="badge">{rank_of[i]}</span>'
+                         f'<span class="fw" style="background:rgba(255,77,94,{0.35 + 0.55 * a:.2f})">{w}</span></span>')
+        elif a >= 0.12:
+            spans.append(f'<span class="fw" style="background:rgba(255,77,94,{0.10 + 0.45 * a:.2f})">{w}</span>')
+        else:
+            spans.append(w)
+    email = '<div class="email-view">' + " ".join(spans) + "</div>"
+
+    items = []
+    words = [w for w, _ in pairs]
+    for r, i in enumerate(ranked, start=1):
+        share = pos[i] / total
+        lo, hi = max(0, i - 6), min(len(words), i + 7)
+        ctx = " ".join(html.escape(x) for x in words[lo:i]) + f" <b>{html.escape(words[i])}</b> " + \
+              " ".join(html.escape(x) for x in words[i + 1:hi])
+        ctx = ("… " if lo > 0 else "") + ctx + (" …" if hi < len(words) else "")
+        items.append(f"""
+        <a class="focus-item" href="#focus-{r}">
+          <div class="n">{r}</div>
+          <div style="flex:1;min-width:0">
+            <div style="display:flex;align-items:center;gap:8px"><span class="w">{html.escape(words[i])}</span>
+                 <span class="share">{share:.0%} of focus</span></div>
+            <div class="ctx">{ctx}</div>
+            <div class="bar"><div style="width:{max(4, share / (pos[ranked[0]] / total) * 100):.0f}%"></div></div>
+          </div>
+        </a>""")
+    return email, "".join(items)
 
 
 # ---------------------------------------------------------------- warning signs
@@ -147,8 +306,7 @@ except Exception as exc:
     st.error(
         f"Could not load the model from **{MODEL_SOURCE}**.\n\n"
         "- Running locally: put the `snarescan_model` folder next to `app.py`.\n"
-        "- Using Hugging Face Hub: set `SNARESCAN_MODEL` to your repo id "
-        "(e.g. `your-username/snarescan-distilbert`) in `.streamlit/secrets.toml` or the app's Secrets, "
+        "- Using Hugging Face Hub: set `SNARESCAN_MODEL` to your repo id in the app's Secrets, "
         "and `HF_TOKEN` if the repo is private."
     )
     with st.expander("Error details"):
@@ -157,85 +315,123 @@ except Exception as exc:
 
 # ---------------------------------------------------------------- sidebar
 with st.sidebar:
-    st.header("⚙️ Settings")
-    options = {"Default (0.50)": 0.5}
+    st.markdown("### ⚙️ Settings")
+    options = {"Default (50%)": 0.5}
     if "dev_threshold" in info:
-        options[f"Validation-tuned ({info['dev_threshold']:.2f})"] = float(info["dev_threshold"])
-    choice = st.radio("Flag as phishing when probability ≥", list(options), index=0)
+        options[f"Validation-tuned ({info['dev_threshold']:.0%})"] = float(info["dev_threshold"])
+    choice = st.radio("Flag as phishing when score ≥", list(options), index=0)
     threshold = options[choice]
-    show_signs = st.toggle("Show warning-sign checklist", value=True)
-
+    show_focus = st.toggle("Show what the model focused on", value=True)
+    show_signs = st.toggle("Show rule-based checklist", value=True)
     st.divider()
-    st.header("🧠 Model")
-    st.write(f"**Base:** {info.get('base_model', 'distilbert-base-uncased')}")
-    st.write(f"**Trained on:** {info.get('training_data', 'Enron-v2 + E-PhishLLM (train split)')}")
-    st.write(f"**Loaded from:** {'local folder' if IS_LOCAL else 'Hugging Face Hub'}")
-    st.write(f"**Running on:** {device.upper()}")
+    st.markdown("### 🧠 Model")
+    st.caption(f"**{info.get('base_model', 'distilbert-base-uncased')}** fine-tuned on "
+               f"{info.get('training_data', 'Enron-v2 + E-PhishLLM')}")
+    st.caption(f"Loaded from {'local folder' if IS_LOCAL else 'Hugging Face Hub'} · running on {device.upper()}")
 
-# ---------------------------------------------------------------- main
-st.title("🎣 SnareScan")
-st.write("Paste an email and SnareScan estimates whether it is **phishing** or **legitimate**, "
-         "using a DistilBERT model fine-tuned on Enron-v2 and E-PhishLLM.")
+# ---------------------------------------------------------------- hero
+st.markdown("""
+<div class="hero">
+  <div class="hero-logo">🎣</div>
+  <div><h1>SnareScan</h1>
+       <p>AI phishing email detector · DistilBERT fine-tuned on Enron-v2 + E-PhishLLM</p></div>
+</div>
+<div style="margin:6px 0 18px">
+  <span class="chip">🔍 Explains its decision</span><span class="chip">📄 Batch CSV</span><span class="chip">🌙 Runs on CPU</span>
+</div>""", unsafe_allow_html=True)
 
-tab_single, tab_batch, tab_about = st.tabs(["📧 Check one email", "📄 Check a CSV file", "📊 About the model"])
+tab_single, tab_batch, tab_about = st.tabs(["📧  Scan an email", "📄  Scan a CSV", "📊  About the model"])
 
-# ----- single email
+# ---------------------------------------------------------------- single email
 with tab_single:
-    st.write("Try an example:")
+    st.caption("TRY AN EXAMPLE")
     cols = st.columns(len(EXAMPLES))
     for col, (name, (subj, body)) in zip(cols, EXAMPLES.items()):
         if col.button(name, use_container_width=True):
             st.session_state["subject"], st.session_state["body"] = subj, body
+            st.session_state.pop("result", None)
 
-    left, right = st.columns([3, 2], gap="large")
+    left, right = st.columns([5, 4], gap="large")
     with left:
-        subject = st.text_input("Subject", key="subject")
-        body = st.text_area("Body", key="body", height=260)
-        analyze = st.button("Analyze email", type="primary", use_container_width=True)
-
-    with right:
-        if analyze:
+        subject = st.text_input("Subject", key="subject", placeholder="e.g. Your account will be suspended")
+        body = st.text_area("Body", key="body", height=280, placeholder="Paste the email text here…")
+        if st.button("Scan email", type="primary", use_container_width=True):
             text = join_email(subject, body)
             if not text:
                 st.warning("Enter a subject or body first.")
             else:
-                prob = model.predict_proba([text])[0]
-                is_phish = prob >= threshold
-                if is_phish:
-                    st.error(f"### ⚠️ Likely phishing\nPhishing probability: **{prob:.1%}**")
-                else:
-                    st.success(f"### ✅ Likely legitimate\nPhishing probability: **{prob:.1%}**")
-                st.progress(min(max(prob, 0.0), 1.0), text=f"Threshold {threshold:.2f}")
+                with st.spinner("Scanning…"):
+                    st.session_state["result"] = {
+                        "text": text,
+                        "prob": model.predict_proba([text])[0],
+                        "pairs": model.explain(text) if show_focus else None,
+                        "tokens": model.n_tokens(text),
+                    }
 
-                n_tokens = model.n_tokens(text)
-                if n_tokens > MAX_LENGTH:
-                    st.caption(f"This email has {n_tokens} tokens; the model only read the first {MAX_LENGTH}.")
-
-                if show_signs:
-                    signs, links = warning_signs(text)
-                    st.subheader("Warning-sign checklist")
-                    st.caption("Simple rules, separate from the model. Use them to see *why* an email looks suspicious.")
-                    if not signs and not links:
-                        st.write("No common warning signs found.")
-                    for name, hits in signs:
-                        st.markdown(f"- **{name}:** " + ", ".join(f"“{h}”" for h in hits))
-                    for note in links:
-                        st.markdown(f"- {note}")
-                    n_signs = len(signs) + len(links)
-                    if not is_phish and n_signs >= 3:
-                        st.warning("The model says legitimate, but this email has several common phishing signs. "
-                                   "Be careful, and verify through an official channel.")
-                    elif is_phish and n_signs == 0:
-                        st.info("The model flagged this email, but none of the simple warning-sign rules matched. "
-                                "It may be reacting to wording or style.")
+    with right:
+        res = st.session_state.get("result")
+        if not res:
+            st.markdown('<div class="card"><h3>Ready when you are</h3>'
+                        '<div class="sub">Pick an example or paste an email, then press <b>Scan email</b>. '
+                        'You will see the verdict, the words the model focused on, and a rule-based checklist.</div></div>',
+                        unsafe_allow_html=True)
         else:
-            st.info("Pick an example or paste an email, then click **Analyze email**.")
+            p = res["prob"]
+            st.markdown(verdict_html(p, threshold), unsafe_allow_html=True)
+            st.caption("The score is the model's confidence, not a guarantee. Fine-tuned models like this one are "
+                       "often overconfident, so scores near 0% or 100% are shown as “<1%” or “99%+”.")
+            if res["tokens"] > MAX_LENGTH:
+                st.caption(f"This email has {res['tokens']} tokens; the model read only the first {MAX_LENGTH}.")
 
-# ----- batch CSV
+            if show_signs:
+                signs, links = warning_signs(res["text"])
+                rows = [f'<div class="sign"><b>{n}:</b> ' + ", ".join(f"“{html.escape(h)}”" for h in hits) + "</div>"
+                        for n, hits in signs] + [f'<div class="sign">{html.escape(x).replace("`", "")}</div>' for x in links]
+                st.markdown('<div class="card"><h3>🧾 Rule-based checklist</h3>'
+                            '<div class="sub">Fixed rules written by us, <b>not</b> the model. '
+                            'Compare them with what the model focused on.</div>'
+                            + ("".join(rows) or '<div class="sub">No common warning signs found.</div>') + "</div>",
+                            unsafe_allow_html=True)
+                n_signs = len(signs) + len(links)
+                if p < threshold and n_signs >= 3:
+                    st.warning("The model says legitimate, but this email has several common phishing signs. "
+                               "Verify it through an official channel.")
+
+    # ----- focus view (full width under the inputs)
+    res = st.session_state.get("result")
+    if res and show_focus and res.get("pairs") is not None:
+        email, items = focus_html(res["pairs"])
+        st.markdown('<div class="card" style="margin-top:8px"><h3>🔴 What the model focused on</h3>'
+                    '<div class="sub">From the model itself: each word was removed one at a time and the email re-scored. '
+                    'The redder the word, the more it pushed the model toward <b>phishing</b>. '
+                    'Numbers mark the top words; click one in the list to jump to it.</div>'
+                    '<div class="legend">less <span class="sw"></span> more push toward phishing</div></div>',
+                    unsafe_allow_html=True)
+        if email is None:
+            st.info("No single word pushed the model toward phishing. Its decision rests on the email as a whole.")
+        else:
+            c1, c2 = st.columns([3, 2], gap="large")
+            with c1:
+                st.markdown(email, unsafe_allow_html=True)
+                if len(res["text"].split()) > 200:
+                    st.caption("Only the first 200 words were checked.")
+            with c2:
+                st.markdown(f"**Top {min(TOP_FOCUS, items.count('focus-item'))} focus points**")
+                st.markdown(items, unsafe_allow_html=True)
+            neg = sorted([(w, v) for w, v in res["pairs"] if v < 0], key=lambda x: x[1])[:6]
+            if neg:
+                with st.expander("Words that pulled the score toward legitimate"):
+                    st.write(", ".join(f"`{w}`" for w, _ in neg))
+    elif res and show_focus:
+        st.caption("Press **Scan email** again to see what the model focused on.")
+
+# ---------------------------------------------------------------- batch CSV
 with tab_batch:
-    st.write("Upload a CSV with a **text** column, or **subject** and **body** columns. "
-             "If it also has a **label** column (0 = legitimate, 1 = phishing), the scores are shown.")
-    upload = st.file_uploader("CSV file", type=["csv"])
+    st.markdown('<div class="card"><h3>Scan many emails at once</h3><div class="sub">Upload a CSV with a '
+                '<b>text</b> column, or <b>subject</b> and <b>body</b> columns. Add a <b>label</b> column '
+                '(0 = legitimate, 1 = phishing) to see accuracy, F1 and a confusion matrix.</div></div>',
+                unsafe_allow_html=True)
+    upload = st.file_uploader("CSV file", type=["csv"], label_visibility="collapsed")
     if upload is not None:
         df = pd.read_csv(upload)
         lower = {c.lower(): c for c in df.columns}
@@ -247,14 +443,14 @@ with tab_batch:
             st.error("The CSV needs a 'text' column, or both 'subject' and 'body' columns.")
             st.stop()
 
-        progress = st.progress(0.0, text=f"Classifying {len(texts):,} emails…")
+        progress = st.progress(0.0, text=f"Scanning {len(texts):,} emails…")
         probs, step = [], 64
         for i in range(0, len(texts), step):
             probs += model.predict_proba(texts[i:i + step])
-            progress.progress(min(1.0, (i + step) / max(1, len(texts))), text=f"Classified {len(probs):,} / {len(texts):,}")
+            progress.progress(min(1.0, (i + step) / max(1, len(texts))), text=f"Scanned {len(probs):,} / {len(texts):,}")
         progress.empty()
 
-        df["phishing_probability"] = [round(p, 4) for p in probs]
+        df["phishing_score"] = [fmt_score(p) for p in probs]
         df["prediction"] = ["phishing" if p >= threshold else "legitimate" for p in probs]
         c1, c2 = st.columns(2)
         c1.metric("Emails", f"{len(df):,}")
@@ -266,52 +462,52 @@ with tab_batch:
             ok = y.isin([0, 1])
             yt, yp = y[ok].astype(int), (df.loc[ok, "prediction"] == "phishing").astype(int)
             m = st.columns(4)
-            m[0].metric("Accuracy", f"{accuracy_score(yt, yp):.2%}")
+            m[0].metric("Accuracy", f"{accuracy_score(yt, yp):.1%}")
             m[1].metric("Phishing F1", f"{f1_score(yt, yp, zero_division=0):.3f}")
             m[2].metric("Precision", f"{precision_score(yt, yp, zero_division=0):.3f}")
             m[3].metric("Recall", f"{recall_score(yt, yp, zero_division=0):.3f}")
             cm = confusion_matrix(yt, yp, labels=[0, 1])
-            st.write("Confusion matrix")
             st.dataframe(pd.DataFrame(cm, index=["actual legitimate", "actual phishing"],
                                       columns=["predicted legitimate", "predicted phishing"]))
 
         st.dataframe(df, use_container_width=True)
         buf = io.StringIO()
-        df.to_csv(buf, index=False)
+        df.assign(phishing_probability=[round(p, 4) for p in probs]).to_csv(buf, index=False)
         st.download_button("Download results CSV", buf.getvalue(), "snarescan_predictions.csv", "text/csv")
 
-# ----- about
+# ---------------------------------------------------------------- about
 with tab_about:
     test = info.get("test_at_0.5")
     if test:
-        st.subheader("Held-out test results")
-        st.caption(f"This saved model on {info.get('test_n', 3451):,} E-PhishLLM emails it never saw in training "
-                   "(threshold 0.50).")
+        st.markdown(f'<div class="card"><h3>Held-out test results</h3><div class="sub">This saved model on '
+                    f'{info.get("test_n", 3451):,} E-PhishLLM emails it never saw during training (threshold 50%).</div></div>',
+                    unsafe_allow_html=True)
         m = st.columns(5)
-        m[0].metric("Accuracy", f"{test['accuracy']:.2%}")
-        m[1].metric("Phishing F1", f"{test['f1_binary_phishing']:.4f}")
-        m[2].metric("Precision", f"{test['precision_phishing']:.4f}")
-        m[3].metric("Recall", f"{test['recall_phishing']:.4f}")
+        m[0].metric("Accuracy", f"{test['accuracy']:.1%}")
+        m[1].metric("Phishing F1", f"{test['f1_binary_phishing']:.3f}")
+        m[2].metric("Precision", f"{test['precision_phishing']:.3f}")
+        m[3].metric("Recall", f"{test['recall_phishing']:.3f}")
         if "auroc" in test:
-            m[4].metric("AUROC", f"{test['auroc']:.4f}")
+            m[4].metric("AUROC", f"{test['auroc']:.3f}")
         if "confusion_matrix" in test:
             st.dataframe(pd.DataFrame(test["confusion_matrix"], index=["actual legitimate", "actual phishing"],
                                       columns=["predicted legitimate", "predicted phishing"]))
-        hold = info.get("enron_holdout_at_0.5")
-        if hold:
-            st.write(f"On the Enron-v2 holdout (older emails), phishing F1 is **{hold['f1_binary_phishing']:.4f}**.")
     else:
         st.info("No model_info.json was found, so test scores can't be shown.")
 
-    st.subheader("What these numbers do and don't mean")
-    st.markdown(
-        "- **Not overfitting.** The test emails were never used in training, and validation and test scores match.\n"
-        "- **In-domain only.** Training and test emails come from the same AI generator (E-PhishLLM). "
-        "The classes differ in easy ways: phishing emails are shorter, often say “Dear User”, and many contain "
-        "`<<link>>` placeholders. A simple TF-IDF model also reaches about 99%.\n"
-        "- **New sources are harder.** Our earlier Enron-only model scored only 0.54 F1 on E-PhishLLM, "
-        "so expect lower accuracy on real phishing from other sources.\n"
-        "- **Use it as a second opinion.** Always verify suspicious emails through official channels."
-    )
+    st.markdown("""
+<div class="card"><h3>What these numbers do and don't mean</h3>
+<div class="sub" style="margin:0">
+<p>✅ <b>Not overfitting.</b> The test emails were never used in training, and validation and test scores match.</p>
+<p>⚠️ <b>In-domain only.</b> Training and test emails come from the same AI generator (E-PhishLLM). The classes differ in easy
+ways: phishing emails are shorter, often say “Dear User”, and many contain <code>&lt;&lt;link&gt;&gt;</code> placeholders.
+A simple TF-IDF model also reaches about 99%.</p>
+<p>📉 <b>New sources are harder.</b> Our earlier Enron-only model scored only 0.54 F1 on E-PhishLLM, so expect lower
+accuracy on real phishing from other sources.</p>
+<p>🎯 <b>Overconfident scores.</b> The model almost always outputs scores near 0% or 100%, so treat the score as a
+ranking, not an exact chance.</p>
+<p style="margin-bottom:0">🛡️ <b>Use it as a second opinion.</b> Always verify suspicious emails through official channels.</p>
+</div></div>""", unsafe_allow_html=True)
 
-st.caption("SnareScan is a student research demo. Predictions can be wrong.")
+st.markdown('<div class="footer">SnareScan · student research demo · predictions can be wrong</div>',
+            unsafe_allow_html=True)
