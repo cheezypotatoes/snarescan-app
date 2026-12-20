@@ -15,6 +15,7 @@ from urllib.parse import urlparse
 import pandas as pd
 import streamlit as st
 
+from generator import make_email
 from predictor import SnareScanModel
 
 APP_DIR = Path(__file__).resolve().parent
@@ -291,37 +292,6 @@ def warning_signs(text):
     return found, link_warnings(text)
 
 
-# ---------------------------------------------------------------- examples
-EXAMPLES = {
-    "🎣 Bank phishing": (
-        "Urgent: Your account access will be suspended",
-        "Dear Customer,\n\nWe detected unusual sign-in activity on your Northbridge Bank account. "
-        "To avoid permanent suspension, please verify your identity within 24 hours by confirming "
-        "your username, password and card details at the secure link below:\n\n"
-        "http://northbridge-secure-verify.com/login\n\nFailure to respond will result in your account "
-        "being locked.\n\nNorthbridge Bank Security Team",
-    ),
-    "🎣 CEO gift-card scam": (
-        "Quick favor",
-        "Hi,\n\nAre you at your desk? I'm in back-to-back meetings and need you to buy four $100 gift cards "
-        "for a client today. Scratch the backs and send me photos of the codes as soon as possible. "
-        "I'll pay you back this afternoon.\n\nThanks,\nRobert\nSent from my phone",
-    ),
-    "✅ Team meeting notes": (
-        "Notes from Thursday's project meeting",
-        "Hi team,\n\nThanks for joining the meeting yesterday. As agreed, Ana will finish the data "
-        "cleaning by Monday, and I will draft the methodology section. Our next check-in is on "
-        "Thursday at 3 PM in Room 204.\n\nLet me know if I missed anything.\n\nBest,\nMarco",
-    ),
-    "✅ Order shipped": (
-        "Your order #48213 has shipped",
-        "Hi Jamie,\n\nGood news: your order of 2 items has shipped and should arrive on Friday. "
-        "You can track the package any time from the Orders page in your account at "
-        "https://www.example-store.com/orders.\n\nThanks for shopping with us!\nExample Store",
-    ),
-}
-
-
 # ---------------------------------------------------------------- load
 try:
     model, MODEL_SOURCE = load_model(MODEL_SOURCES, HF_TOKEN, APP_VERSION)
@@ -373,12 +343,29 @@ tab_single, tab_batch, tab_about = st.tabs(["📧  Scan an email", "📄  Scan a
 
 # ---------------------------------------------------------------- single email
 with tab_single:
-    st.caption("TRY AN EXAMPLE")
-    cols = st.columns(len(EXAMPLES))
-    for col, (name, (subj, body)) in zip(cols, EXAMPLES.items()):
-        if col.button(name, use_container_width=True):
-            st.session_state["subject"], st.session_state["body"] = subj, body
-            st.session_state.pop("result", None)
+    st.caption("GENERATE A TEST EMAIL · new every click, never in the model's training data")
+    g_style, g1, g2, g3 = st.columns([1.3, 1, 1, 1])
+    style = g_style.radio("Style", ["Subtle", "Obvious"], horizontal=True, label_visibility="collapsed",
+                          help="Obvious: classic phishing signs (urgency, threats, password requests). "
+                               "Subtle: calm, realistic wording that the model has not seen in training.")
+    clicked = None
+    if g1.button("🎣 Random phishing", use_container_width=True):
+        clicked = "phishing"
+    if g2.button("✅ Random legitimate", use_container_width=True):
+        clicked = "legitimate"
+    if g3.button("🎲 Surprise me", use_container_width=True, help="Random type; the answer is revealed after you scan."):
+        clicked = "surprise"
+    if clicked:
+        e = make_email(clicked, style.lower())
+        st.session_state["subject"], st.session_state["body"] = e["subject"], e["body"]
+        st.session_state["truth"] = {"label": e["label"], "scenario": e["scenario"], "hidden": clicked == "surprise",
+                                     "text": join_email(e["subject"], e["body"]), "style": style}
+        st.session_state.pop("result", None)
+    truth = st.session_state.get("truth")
+    if truth and not truth["hidden"]:
+        st.caption(f"Generated: **{'phishing' if truth['label'] else 'legitimate'}** · {truth['scenario']} · {truth['style'].lower()} style")
+    elif truth:
+        st.caption("Generated: **mystery email** – scan it to reveal the answer.")
 
     left, right = st.columns([5, 4], gap="large")
     with left:
@@ -390,23 +377,41 @@ with tab_single:
                 st.warning("Enter a subject or body first.")
             else:
                 with st.spinner("Scanning…"):
+                    t = st.session_state.get("truth")
                     st.session_state["result"] = {
+                        "truth": t if t and t["text"] == text else None,   # only if the generated email wasn't edited
                         "text": text,
                         "prob": model.predict_proba([text])[0],
                         "explain": model.explain(text) if show_focus else None,
                         "tokens": model.n_tokens(text),
                     }
+                    r = st.session_state["result"]
+                    if r["truth"]:
+                        board = st.session_state.setdefault("board", {"right": 0, "total": 0})
+                        board["total"] += 1
+                        board["right"] += int((r["prob"] >= threshold) == bool(r["truth"]["label"]))
 
     with right:
         res = st.session_state.get("result")
         if not res:
             st.markdown('<div class="card"><h3>Ready when you are</h3>'
-                        '<div class="sub">Pick an example or paste an email, then press <b>Scan email</b>. '
+                        '<div class="sub">Generate a test email above or paste your own, then press <b>Scan email</b>. '
                         'You will see the verdict, the words the model focused on, and a rule-based checklist.</div></div>',
                         unsafe_allow_html=True)
         else:
             p = res["prob"]
             st.markdown(verdict_html(p, threshold), unsafe_allow_html=True)
+            t = res.get("truth")
+            if t:
+                right = (p >= threshold) == bool(t["label"])
+                actual = "phishing" if t["label"] else "legitimate"
+                board = st.session_state.get("board", {"right": 0, "total": 0})
+                color = "#34d399" if right else "#ff4d5e"
+                st.markdown(f'<div class="card" style="border-color:{color}55"><h3>{"✓ The model got it right" if right else "✗ The model got it wrong"}</h3>'
+                            f'<div class="sub" style="margin:0">This generated email is <b style="color:{color}">{actual}</b> '
+                            f'({html.escape(t["scenario"])}, {t["style"].lower()} style).<br>'
+                            f'Model score on generated emails this session: <b>{board["right"]}/{board["total"]}</b></div></div>',
+                            unsafe_allow_html=True)
             st.caption("The score is the model's confidence, not a guarantee. Fine-tuned models like this one are "
                        "often overconfident, so scores near 0% or 100% are shown as “<1%” or “99%+”.")
             if res["tokens"] > MAX_LENGTH:
