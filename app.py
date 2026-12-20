@@ -19,7 +19,8 @@ from predictor import SnareScanModel
 
 APP_DIR = Path(__file__).resolve().parent
 DEFAULT_LOCAL_MODEL = APP_DIR / "snarescan_model"
-DEFAULT_HUB_MODEL = "jorgeMac1223/snarescan-distilbert"
+HUB_MODELS = ["jorgeMac1223/snarescan-distilbert-v2", "jorgeMac1223/snarescan-distilbert"]  # tried in order
+APP_VERSION = "3"  # bump to force a fresh model load after code changes
 MAX_LENGTH = 512
 TOP_FOCUS = 5
 
@@ -80,6 +81,8 @@ html, body, [class*="css"], .stApp { font-family: 'Inter', system-ui, sans-serif
               border: 1px solid var(--line); background: rgba(255,255,255,0.02); margin-bottom: 8px; text-decoration:none; }
 a.focus-item, a.focus-item * { text-decoration: none !important; color: inherit; }
 .focus-item:hover { border-color: rgba(255,77,94,0.45); background: var(--red-soft); }
+.badge.g, .focus-item .n.g { background: #10b981; box-shadow: 0 0 0 3px rgba(16,185,129,0.25); }
+.strength { font-size:0.72rem; font-weight:700; padding:1px 8px; border-radius:999px; border:1px solid var(--line); color: var(--muted); }
 .focus-item .n { flex: none; width: 26px; height: 26px; border-radius: 8px; display:grid; place-items:center;
                  background: var(--red); color: #fff; font-weight: 800; font-size: 0.8rem; }
 .focus-item .w { font-weight: 700; color: #fff !important; }
@@ -87,10 +90,10 @@ a.focus-item, a.focus-item * { text-decoration: none !important; color: inherit;
 .focus-item .ctx b { color: #ffd0d5; }
 .bar { height: 6px; border-radius: 999px; background: rgba(255,255,255,0.07); margin-top: 6px; }
 .bar > div { height: 100%; border-radius: 999px; background: linear-gradient(90deg, #ff4d5e, #ff8a7a); }
+.bar.g > div { background: linear-gradient(90deg, #10b981, #6ee7b7); }
 .share { margin-left:auto; color:#ffb3bb !important; font-weight:700; font-size:0.85rem; white-space:nowrap; }
 .legend { display:flex; gap:14px; align-items:center; color: var(--muted); font-size: 0.8rem; margin: 8px 0 2px; }
-.legend .sw { display:inline-block; width: 34px; height: 10px; border-radius: 4px;
-              background: linear-gradient(90deg, rgba(255,77,94,0.18), rgba(255,77,94,0.85)); vertical-align: middle; }
+.legend .sw { display:inline-block; width: 14px; height: 14px; border-radius: 4px; vertical-align: middle; }
 
 /* sign list */
 .sign { padding: 8px 12px; border-radius: 10px; border:1px solid var(--line); margin-bottom: 6px; font-size: 0.88rem; }
@@ -125,16 +128,26 @@ def get_setting(name, default=None):
         return default
 
 
-MODEL_SOURCE = get_setting(
-    "SNARESCAN_MODEL", str(DEFAULT_LOCAL_MODEL) if DEFAULT_LOCAL_MODEL.is_dir() else DEFAULT_HUB_MODEL
-)
+_setting = get_setting("SNARESCAN_MODEL")
+if _setting:
+    MODEL_SOURCES = (_setting,)
+elif DEFAULT_LOCAL_MODEL.is_dir():
+    MODEL_SOURCES = (str(DEFAULT_LOCAL_MODEL),)
+else:
+    MODEL_SOURCES = tuple(HUB_MODELS)
 HF_TOKEN = get_setting("HF_TOKEN")
-IS_LOCAL = Path(MODEL_SOURCE).is_dir()
 
 
 @st.cache_resource(show_spinner="Loading the SnareScan model (first start can take ~30 s)…")
-def load_model(source, token):
-    return SnareScanModel.load(source, token=token, max_length=MAX_LENGTH)
+def load_model(sources, token, app_version):
+    """Load the first source that works (v2 first, then v1). Returns (model, source)."""
+    errors = []
+    for src in sources:
+        try:
+            return SnareScanModel.load(src, token=token, max_length=MAX_LENGTH), src
+        except Exception as exc:  # e.g. v2 not uploaded yet
+            errors.append(f"{src}: {type(exc).__name__}: {exc}")
+    raise RuntimeError("\n".join(errors))
 
 
 join_email = SnareScanModel.join_email
@@ -170,48 +183,60 @@ def verdict_html(p, threshold):
     </div>"""
 
 
-def focus_html(pairs, top_n=TOP_FOCUS):
-    """Email with red highlights + numbered badges on the top words, and a matching focus map."""
-    pos = [max(0.0, v) for _, v in pairs]
-    total = sum(pos)
-    if total <= 1e-9:
-        return None, None
-    peak = max(pos)
-    ranked = sorted([i for i, v in enumerate(pos) if v > 0], key=lambda i: pos[i], reverse=True)[:top_n]
-    rank_of = {i: r + 1 for r, i in enumerate(ranked)}
+MIN_EFFECT, STRONG_EFFECT = 0.15, 1.0   # in logit units; smaller effects are not highlighted
+
+
+def strength(v):
+    v = abs(v)
+    return "Strong" if v >= STRONG_EFFECT else ("Moderate" if v >= 0.4 else "Weak")
+
+
+def focus_html(base_margin, pairs, is_phish, top_n=TOP_FOCUS):
+    """Email with highlights (red = toward phishing, green = toward legitimate), numbered badges on the words that
+    most supported the verdict, and a list showing how the score changes without each word."""
+    direction = 1.0 if is_phish else -1.0
+    support = [v * direction for _, v in pairs]                    # > 0 means the word supports the verdict
+    top = sorted([i for i, v in enumerate(support) if v >= MIN_EFFECT], key=lambda i: support[i], reverse=True)[:top_n]
+    rank_of = {i: r + 1 for r, i in enumerate(top)}
+    g = "" if is_phish else " g"
 
     spans = []
-    for i, (word, _) in enumerate(pairs):
-        a = pos[i] / peak
+    for i, (word, v) in enumerate(pairs):
         w = html.escape(word)
+        if abs(v) < MIN_EFFECT:
+            spans.append(w); continue
+        a = min(1.0, abs(v) / 2.0)
+        bg = f"rgba(255,77,94,{0.18 + 0.62 * a:.2f})" if v > 0 else f"rgba(16,185,129,{0.18 + 0.55 * a:.2f})"
+        word_html = f'<span class="fw" title="{strength(v)} push toward {"phishing" if v > 0 else "legitimate"}" style="background:{bg}">{w}</span>'
         if i in rank_of:
-            spans.append(f'<span id="focus-{rank_of[i]}"><span class="badge">{rank_of[i]}</span>'
-                         f'<span class="fw" style="background:rgba(255,77,94,{0.35 + 0.55 * a:.2f})">{w}</span></span>')
-        elif a >= 0.12:
-            spans.append(f'<span class="fw" style="background:rgba(255,77,94,{0.10 + 0.45 * a:.2f})">{w}</span>')
-        else:
-            spans.append(w)
+            word_html = f'<span id="focus-{rank_of[i]}"><span class="badge{g}">{rank_of[i]}</span>{word_html}</span>'
+        spans.append(word_html)
     email = '<div class="email-view">' + " ".join(spans) + "</div>"
 
-    items = []
     words = [w for w, _ in pairs]
-    for r, i in enumerate(ranked, start=1):
-        share = pos[i] / total
+    p_now = model.margin_to_proba(base_margin)
+    def item(r, i, cls):
+        v = pairs[i][1]
         lo, hi = max(0, i - 6), min(len(words), i + 7)
         ctx = " ".join(html.escape(x) for x in words[lo:i]) + f" <b>{html.escape(words[i])}</b> " + \
               " ".join(html.escape(x) for x in words[i + 1:hi])
         ctx = ("… " if lo > 0 else "") + ctx + (" …" if hi < len(words) else "")
-        items.append(f"""
+        p_without = model.margin_to_proba(base_margin - v)
+        return f"""
         <a class="focus-item" href="#focus-{r}">
-          <div class="n">{r}</div>
+          <div class="n{cls}">{r}</div>
           <div style="flex:1;min-width:0">
             <div style="display:flex;align-items:center;gap:8px"><span class="w">{html.escape(words[i])}</span>
-                 <span class="share">{share:.0%} of focus</span></div>
+                 <span class="strength">{strength(v)}</span></div>
+            <div class="share" style="margin:2px 0 0">Score without this word: {fmt_score(p_now)} → {fmt_score(p_without)}</div>
             <div class="ctx">{ctx}</div>
-            <div class="bar"><div style="width:{max(4, share / (pos[ranked[0]] / total) * 100):.0f}%"></div></div>
+            <div class="bar{cls}"><div style="width:{max(4, min(100, abs(v) / 3.0 * 100)):.0f}%"></div></div>
           </div>
-        </a>""")
-    return email, "".join(items)
+        </a>"""
+    items = "".join(item(r, i, g) for r, i in enumerate(top, start=1))
+    other = sorted([i for i, v in enumerate(support) if v <= -MIN_EFFECT], key=lambda i: support[i])[:top_n]
+    other_items = [(words[i], strength(pairs[i][1])) for i in other]
+    return email, items, other_items
 
 
 # ---------------------------------------------------------------- warning signs
@@ -299,12 +324,13 @@ EXAMPLES = {
 
 # ---------------------------------------------------------------- load
 try:
-    model = load_model(MODEL_SOURCE, HF_TOKEN)
+    model, MODEL_SOURCE = load_model(MODEL_SOURCES, HF_TOKEN, APP_VERSION)
     info, device = model.info, model.device
+    IS_LOCAL = Path(MODEL_SOURCE).is_dir()
 except Exception as exc:
     st.title("🎣 SnareScan")
     st.error(
-        f"Could not load the model from **{MODEL_SOURCE}**.\n\n"
+        f"Could not load the model from **{', '.join(MODEL_SOURCES)}**.\n\n"
         "- Running locally: put the `snarescan_model` folder next to `app.py`.\n"
         "- Using Hugging Face Hub: set `SNARESCAN_MODEL` to your repo id in the app's Secrets, "
         "and `HF_TOKEN` if the repo is private."
@@ -327,7 +353,10 @@ with st.sidebar:
     st.markdown("### 🧠 Model")
     st.caption(f"**{info.get('base_model', 'distilbert-base-uncased')}** fine-tuned on "
                f"{info.get('training_data', 'Enron-v2 + E-PhishLLM')}")
-    st.caption(f"Loaded from {'local folder' if IS_LOCAL else 'Hugging Face Hub'} · running on {device.upper()}")
+    st.caption(f"Version **{info.get('version', 'v1')}** · loaded from {'local folder' if IS_LOCAL else 'Hugging Face Hub'} "
+               f"· running on {device.upper()}")
+    if model.temperature != 1.0:
+        st.caption(f"Scores calibrated with temperature {model.temperature:.2f}.")
 
 # ---------------------------------------------------------------- hero
 st.markdown("""
@@ -364,7 +393,7 @@ with tab_single:
                     st.session_state["result"] = {
                         "text": text,
                         "prob": model.predict_proba([text])[0],
-                        "pairs": model.explain(text) if show_focus else None,
+                        "explain": model.explain(text) if show_focus else None,
                         "tokens": model.n_tokens(text),
                     }
 
@@ -393,35 +422,45 @@ with tab_single:
                             + ("".join(rows) or '<div class="sub">No common warning signs found.</div>') + "</div>",
                             unsafe_allow_html=True)
                 n_signs = len(signs) + len(links)
-                if p < threshold and n_signs >= 3:
+                if p < threshold and links:
+                    st.warning("⚠️ The model says legitimate, but a link in this email looks suspicious "
+                               "(see the checklist). Don't click it; check the sender through an official channel.")
+                elif p < threshold and n_signs >= 3:
                     st.warning("The model says legitimate, but this email has several common phishing signs. "
                                "Verify it through an official channel.")
 
     # ----- focus view (full width under the inputs)
     res = st.session_state.get("result")
-    if res and show_focus and res.get("pairs") is not None:
-        email, items = focus_html(res["pairs"])
-        st.markdown('<div class="card" style="margin-top:8px"><h3>🔴 What the model focused on</h3>'
-                    '<div class="sub">From the model itself: each word was removed one at a time and the email re-scored. '
-                    'The redder the word, the more it pushed the model toward <b>phishing</b>. '
-                    'Numbers mark the top words; click one in the list to jump to it.</div>'
-                    '<div class="legend">less <span class="sw"></span> more push toward phishing</div></div>',
+    if res and show_focus and res.get("explain") is not None:
+        base_margin, pairs = res["explain"]
+        is_phish = res["prob"] >= threshold
+        email, items, other = focus_html(base_margin, pairs, is_phish)
+        verdict_word = "phishing" if is_phish else "legitimate"
+        st.markdown(f'<div class="card" style="margin-top:8px"><h3>🔍 What the model focused on</h3>'
+                    '<div class="sub">Measured on the model itself: each word was removed one at a time and the email '
+                    're-scored. Numbers mark the words that most supported the verdict '
+                    f'(<b>{verdict_word}</b>); the list shows how the score changes without each one. '
+                    'Words with only a tiny effect are not highlighted.</div>'
+                    '<div class="legend"><span><span class="sw" style="background:rgba(255,77,94,0.75)"></span> pushed toward phishing</span>'
+                    '<span><span class="sw" style="background:rgba(16,185,129,0.7)"></span> pushed toward legitimate</span></div></div>',
                     unsafe_allow_html=True)
-        if email is None:
-            st.info("No single word pushed the model toward phishing. Its decision rests on the email as a whole.")
-        else:
-            c1, c2 = st.columns([3, 2], gap="large")
-            with c1:
-                st.markdown(email, unsafe_allow_html=True)
-                if len(res["text"].split()) > 200:
-                    st.caption("Only the first 200 words were checked.")
-            with c2:
-                st.markdown(f"**Top {min(TOP_FOCUS, items.count('focus-item'))} focus points**")
+        c1, c2 = st.columns([3, 2], gap="large")
+        with c1:
+            st.markdown(email, unsafe_allow_html=True)
+            if len(res["text"].split()) > 200:
+                st.caption("Only the first 200 words were checked.")
+        with c2:
+            if items:
+                st.markdown(f"**Top words behind “{verdict_word}”**")
                 st.markdown(items, unsafe_allow_html=True)
-            neg = sorted([(w, v) for w, v in res["pairs"] if v < 0], key=lambda x: x[1])[:6]
-            if neg:
-                with st.expander("Words that pulled the score toward legitimate"):
-                    st.write(", ".join(f"`{w}`" for w, _ in neg))
+            else:
+                st.info("No single word has a strong effect. The decision comes from the email as a whole "
+                        "(its overall wording and style).")
+            if other:
+                st.markdown(f"**Signals pointing the other way:** " +
+                            ", ".join(f"`{w}` ({s_.lower()})" for w, s_ in other))
+            elif not is_phish:
+                st.caption("No word pushed noticeably toward phishing.")
     elif res and show_focus:
         st.caption("Press **Scan email** again to see what the model focused on.")
 
@@ -492,6 +531,20 @@ with tab_about:
         if "confusion_matrix" in test:
             st.dataframe(pd.DataFrame(test["confusion_matrix"], index=["actual legitimate", "actual phishing"],
                                       columns=["predicted legitimate", "predicted phishing"]))
+        orig, tricky_s = info.get("test_original_at_0.5"), info.get("tricky_at_0.5")
+        if orig or tricky_s:
+            st.markdown('<div class="card"><h3>Harder checks</h3><div class="sub">Original test split (with the '
+                        '<code>&lt;&lt;link&gt;&gt;</code> placeholders) and a hand-written set of '
+                        f'{info.get("tricky_n", 32)} tricky emails: subtle phishing and legitimate emails that use '
+                        'phishing words. The tricky set is small, so treat it as a sanity check.</div></div>',
+                        unsafe_allow_html=True)
+            m = st.columns(4)
+            if orig:
+                m[0].metric("Original test F1", f"{orig['f1_binary_phishing']:.3f}")
+            if tricky_s:
+                m[1].metric("Tricky set accuracy", f"{tricky_s['accuracy']:.0%}")
+                m[2].metric("Tricky phishing caught", f"{tricky_s['recall_phishing']:.0%}")
+                m[3].metric("Tricky false alarms", f"{tricky_s['false_positive_rate']:.0%}")
     else:
         st.info("No model_info.json was found, so test scores can't be shown.")
 
@@ -504,8 +557,11 @@ ways: phishing emails are shorter, often say “Dear User”, and many contain <
 A simple TF-IDF model also reaches about 99%.</p>
 <p>📉 <b>New sources are harder.</b> Our earlier Enron-only model scored only 0.54 F1 on E-PhishLLM, so expect lower
 accuracy on real phishing from other sources.</p>
-<p>🎯 <b>Overconfident scores.</b> The model almost always outputs scores near 0% or 100%, so treat the score as a
-ranking, not an exact chance.</p>
+<p>🎯 <b>Overconfident scores.</b> Fine-tuned models push scores toward 0% or 100%. Version 2 is calibrated with
+temperature scaling on the validation split, but treat the score as a confidence level, not an exact chance.</p>
+<p>🔧 <b>Version 2.</b> Retrained after we found shortcut learning: the <code>&lt;&lt;link&gt;&gt;</code> placeholders were
+replaced with realistic look-alike links and normal links were added to legitimate emails, so the model has to judge
+the link and wording instead of the generator's style.</p>
 <p style="margin-bottom:0">🛡️ <b>Use it as a second opinion.</b> Always verify suspicious emails through official channels.</p>
 </div></div>""", unsafe_allow_html=True)
 
