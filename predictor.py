@@ -60,9 +60,18 @@ class SnareScanModel:
                 out.append(self.model(**enc).logits.float().cpu())
         return torch.cat(out) if out else torch.empty(0, 2)
 
+    @property
+    def temperature(self):
+        """Calibration temperature from model_info.json (1.0 = raw model scores)."""
+        return float(self.info.get("temperature", 1.0))
+
     def predict_proba(self, texts, batch_size=16):
-        """Phishing probability (0-1) for each text."""
-        return torch.softmax(self._logits(texts, batch_size), dim=-1)[:, 1].tolist()
+        """Calibrated phishing probability (0-1) for each text."""
+        return torch.softmax(self._logits(texts, batch_size) / self.temperature, dim=-1)[:, 1].tolist()
+
+    def margin_to_proba(self, margin):
+        """Logit margin (phishing - legitimate) -> calibrated phishing probability."""
+        return float(torch.sigmoid(torch.tensor(margin / self.temperature)))
 
     def predict(self, texts, threshold=None):
         """'phishing' or 'legitimate' for each text."""
@@ -79,15 +88,15 @@ class SnareScanModel:
         phishing score drops. The score is the logit margin (phishing logit - legitimate logit),
         not the probability, because probabilities sit at ~0% or ~100% and barely move.
         Positive impact = the word pushed toward phishing; negative = toward legitimate.
-        Returns [(word, impact), ...] in the original word order.
+        Returns (base_margin, [(word, impact), ...]) in the original word order.
         """
         words = text.split()
         if not words:
-            return []
+            return 0.0, []
         margin = lambda lg: (lg[:, 1] - lg[:, 0]).tolist()
         base = margin(self._logits([text]))[0]
         n = min(len(words), max_words)  # long emails: only the first max_words are explained
         variants = [" ".join(words[:i] + words[i + 1:]) for i in range(n)]
         without = margin(self._logits(variants, batch_size))
         impacts = [base - m for m in without] + [0.0] * (len(words) - n)
-        return list(zip(words, impacts))
+        return base, list(zip(words, impacts))
