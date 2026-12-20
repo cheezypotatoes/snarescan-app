@@ -48,19 +48,21 @@ class SnareScanModel:
         """Same input format used in training: subject + ' ' + body."""
         return f"{str(subject).strip()} {str(body).strip()}".strip()
 
-    def predict_proba(self, texts, batch_size=16):
-        """Phishing probability (0-1) for each text."""
+    def _logits(self, texts, batch_size=16):
         if isinstance(texts, str):
             texts = [texts]
-        probs = []
+        out = []
         for start in range(0, len(texts), batch_size):
             batch = list(texts[start:start + batch_size])
             enc = self.tokenizer(batch, truncation=True, max_length=self.max_length,
                                  padding=True, return_tensors="pt").to(self.device)
             with torch.no_grad():
-                logits = self.model(**enc).logits
-            probs.extend(torch.softmax(logits, dim=-1)[:, 1].tolist())
-        return probs
+                out.append(self.model(**enc).logits.float().cpu())
+        return torch.cat(out) if out else torch.empty(0, 2)
+
+    def predict_proba(self, texts, batch_size=16):
+        """Phishing probability (0-1) for each text."""
+        return torch.softmax(self._logits(texts, batch_size), dim=-1)[:, 1].tolist()
 
     def predict(self, texts, threshold=None):
         """'phishing' or 'legitimate' for each text."""
@@ -69,3 +71,23 @@ class SnareScanModel:
 
     def n_tokens(self, text):
         return len(self.tokenizer(text, truncation=False)["input_ids"])
+
+    def explain(self, text, max_words=200, batch_size=32):
+        """Which words pushed the model toward phishing?
+
+        Leave-one-word-out: remove each word, re-run the model, and measure how much the
+        phishing score drops. The score is the logit margin (phishing logit - legitimate logit),
+        not the probability, because probabilities sit at ~0% or ~100% and barely move.
+        Positive impact = the word pushed toward phishing; negative = toward legitimate.
+        Returns [(word, impact), ...] in the original word order.
+        """
+        words = text.split()
+        if not words:
+            return []
+        margin = lambda lg: (lg[:, 1] - lg[:, 0]).tolist()
+        base = margin(self._logits([text]))[0]
+        n = min(len(words), max_words)  # long emails: only the first max_words are explained
+        variants = [" ".join(words[:i] + words[i + 1:]) for i in range(n)]
+        without = margin(self._logits(variants, batch_size))
+        impacts = [base - m for m in without] + [0.0] * (len(words) - n)
+        return list(zip(words, impacts))
